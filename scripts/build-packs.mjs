@@ -32,11 +32,19 @@ export const STATES = {
   VT: 'Vermont', VA: 'Virginia', WA: 'Washington', WV: 'West Virginia', WI: 'Wisconsin', WY: 'Wyoming',
 };
 
-const ENDPOINTS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'];
+const ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+];
 const USER_AGENT = 'FlockOff-packs/1.0 (+https://github.com/Kaschak-Innovations/flock-off)';
 const PAUSE_MS = 4000;
 const REQUEST_TIMEOUT_MS = 200_000;
 const BUDGET_MS = Number(process.env.BUDGET_MIN ?? 70) * 60_000;
+/** Give up on the night after this many states in a row fail with nothing built: Overpass is down. */
+const OUTAGE_STREAK = 6;
+/** A night that builds nothing only fails the job (and emails) once the oldest pack is this stale. */
+const STALE_FAIL_MS = Number(process.env.STALE_FAIL_HOURS ?? 96) * 3_600_000;
 
 const CF = {
   token: process.env.CLOUDFLARE_API_TOKEN,
@@ -144,6 +152,8 @@ async function main() {
   const failed = [];
   const skipped = [];
   let built = 0;
+  let streak = 0;
+  let outage = false;
 
   const publishIndex = async () => {
     const index = { updated: Date.now(), states: [...byCode.values()].sort((a, b) => a.name.localeCompare(b.name)), failed };
@@ -156,7 +166,7 @@ async function main() {
   for (const code of codes) {
     const name = STATES[code];
     if (!name) throw new Error(`Unknown state ${code}`);
-    if (Date.now() - started > BUDGET_MS) {
+    if (outage || Date.now() - started > BUDGET_MS) {
       skipped.push(code);
       continue;
     }
@@ -169,12 +179,17 @@ async function main() {
       if (kvEnabled) await kvPut(`pack:${code}`, json);
       byCode.set(code, { code, name, count: rows.length, bytes: Buffer.byteLength(json), updated });
       built++;
+      streak = 0;
       console.log(`${code} ${String(rows.length).padStart(6)} cameras  ${(Buffer.byteLength(json) / 1024).toFixed(0)} KB`);
       // Publish the index every few states so progress is visible even if the job dies later.
       if (kvEnabled && built % 5 === 0) await publishIndex();
     } catch (e) {
       failed.push(code);
       console.error(`${code} failed: ${e instanceof Error ? e.message : e}`);
+      if (++streak >= OUTAGE_STREAK && built === 0) {
+        outage = true;
+        console.error(`${OUTAGE_STREAK} states in a row failed and none built: every Overpass server looks unreachable. Stopping for tonight.`);
+      }
     }
     await sleep(PAUSE_MS);
   }
@@ -186,7 +201,17 @@ async function main() {
     `done: ${built} built, ${failed.length} failed${failed.length ? ` (${failed.join(' ')})` : ''}, ` +
       `${skipped.length} left for next run, ${index.states.length} states published`,
   );
-  if (!built) process.exit(1);
+  if (!built) {
+    const published = [...byCode.values()];
+    const oldest = published.length ? Math.min(...published.map((s) => s.updated ?? 0)) : 0;
+    const ageH = Math.round((Date.now() - oldest) / 3_600_000);
+    if (!published.length || Date.now() - oldest > STALE_FAIL_MS) {
+      console.error(`::error::No packs built and the oldest published pack is ${ageH} h old.`);
+      process.exit(1);
+    }
+    // One bad night is normal for a shared public service; the packs already published stay live.
+    console.log(`::warning::No packs built tonight (Overpass unreachable). Published packs stay live; oldest is ${ageH} h old.`);
+  }
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
